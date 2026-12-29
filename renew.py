@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Weirdhost 自动续期脚本（严格登录/过盾/确认/时间晚于校验 + reCAPTCHA 音频兜底）
+Weirdhost 自动续期脚本
+- 严格校验登录、Turnstile、确认弹窗、刷新后到期时间晚于旧时间
+- 修复 requests SOCKS5 依赖（socks5h:// + PySocks）与 reCAPTCHA 音频兜底
 """
 
 import asyncio
+import datetime
+from datetime import timedelta, timezone
 import os
 import random
 import re
+import subprocess
 import tempfile
-import datetime
-from datetime import timezone, timedelta
 import requests
 from patchright.async_api import async_playwright
 
@@ -18,7 +21,12 @@ from patchright.async_api import async_playwright
 #                        配置区域
 # =====================================================================
 
-PROXY_SERVER = os.getenv("PROXY_SERVER", "")
+RAW_PROXY = (os.getenv("PROXY_SERVER") or "").strip()
+if RAW_PROXY.startswith("socks5://"):
+    PROXY_SERVER = "socks5h://" + RAW_PROXY[len("socks5://"):]
+else:
+    PROXY_SERVER = RAW_PROXY
+
 WEIRDHOST_EMAIL = os.getenv("WEIRDHOST_EMAIL", "")
 WEIRDHOST_PASSWORD = os.getenv("WEIRDHOST_PASSWORD", "")
 LOGIN_URL = "https://hub.weirdhost.xyz/auth/login"
@@ -26,10 +34,9 @@ SERVER_DETAIL_URL = "https://hub.weirdhost.xyz/server/20b68126"
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")  # 可选：若配置则用 Whisper 转写音频
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 
 CF_IFRAME_SELECTOR = 'iframe[src*="challenges.cloudflare.com"]'
-RECAPTCHA_BFRAME_SELECTOR = 'iframe[src*="google.com/recaptcha/api2/bframe"], iframe[src*="recaptcha.net/recaptcha/api2/bframe"]'
 SECURITY_TITLE_HINTS = (
     "security verification",
     "just a moment",
@@ -56,7 +63,7 @@ class TelegramNotifier:
         try:
             url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
             payload = {"chat_id": self.chat_id, "text": message, "parse_mode": parse_mode}
-            response = requests.post(url, json=payload, timeout=10)
+            response = requests.post(url, json=payload, timeout=15)
             return response.json().get("ok", False)
         except Exception as e:
             print(f"❌ Telegram 推送异常: {e}")
@@ -72,7 +79,7 @@ class TelegramNotifier:
                 payload = {"chat_id": self.chat_id}
                 if caption:
                     payload["caption"] = caption
-                response = requests.post(url, data=payload, files=files, timeout=20)
+                response = requests.post(url, data=payload, files=files, timeout=25)
                 return response.json().get("ok", False)
         except Exception as e:
             print(f"❌ Telegram 图片发送异常: {e}")
@@ -125,7 +132,7 @@ async def _get_turnstile_token(page):
                     }
                 } catch (e) {}
                 const inputs = document.querySelectorAll(
-                    'input[name="cf-turnstile-response"], input[id$="_response"], input[name="g-recaptcha-response"]'
+                    'input[name="cf-turnstile-response"], input[id$="_response"]'
                 );
                 for (const el of inputs) {
                     if (el.value && el.value.length > 30) return el.value;
@@ -330,7 +337,6 @@ async def solve_modal_turnstile(page, timeout=45, no_frame_wait=10, strict=True)
 # =====================================================================
 
 def _transcribe_audio_bytes(audio_bytes):
-    """尝试转写 reCAPTCHA 音频：优先 OpenAI Whisper（若配置 Key），其次 SpeechRecognition"""
     if OPENAI_API_KEY:
         try:
             resp = requests.post(
@@ -354,13 +360,22 @@ def _transcribe_audio_bytes(audio_bytes):
             mp3_path = tmp.name
         wav_path = mp3_path + ".wav"
         try:
-            # 尝试用 ffmpeg 转 wav（Actions 环境通常有或可跳过）
-            rc = os.system(f'ffmpeg -y -loglevel error -i "{mp3_path}" "{wav_path}"')
-            target = wav_path if rc == 0 and os.path.exists(wav_path) else mp3_path
+            proc = subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", mp3_path, "-ar", "16000", "-ac", "1", wav_path],
+                capture_output=True,
+                timeout=20,
+            )
+            target = wav_path if proc.returncode == 0 and os.path.exists(wav_path) else mp3_path
             recognizer = sr.Recognizer()
             with sr.AudioFile(target) as source:
                 audio_data = recognizer.record(source)
-            return recognizer.recognize_google(audio_data)
+            for lang in ("ko-KR", "en-US"):
+                try:
+                    txt = (recognizer.recognize_google(audio_data, language=lang) or "").strip()
+                    if txt:
+                        return txt
+                except Exception:
+                    continue
         finally:
             for p in (mp3_path, wav_path):
                 if os.path.exists(p):
@@ -377,15 +392,41 @@ async def _find_recaptcha_bframe(page):
     for frame in page.frames:
         url = frame.url or ""
         if "google.com/recaptcha/api2/bframe" in url or "recaptcha.net/recaptcha/api2/bframe" in url:
-            try:
-                if await frame.locator("#audio-button, #recaptcha-audio-button, .rc-audiochallenge-tdownload-link").count() > 0:
-                    return frame
-            except Exception:
-                return frame
+            return frame
     return None
 
+async def _download_audio_via_context_or_requests(page, audio_url):
+    # 优先走当前浏览器上下文带 Cookie/会话下载；失败再退回 requests
+    try:
+        data_url = await page.evaluate(
+            """
+            async (url) => {
+                const res = await fetch(url, { credentials: 'include' });
+                if (!res.ok) return '';
+                const buf = await res.arrayBuffer();
+                const bytes = new Uint8Array(buf);
+                let bin = '';
+                for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+                return btoa(bin);
+            }
+            """,
+            audio_url,
+        )
+        if data_url:
+            import base64
+            raw = base64.b64decode(data_url)
+            if len(raw) >= 500:
+                return raw
+    except Exception:
+        pass
+
+    proxies = {"http": PROXY_SERVER, "https": PROXY_SERVER} if PROXY_SERVER else None
+    resp = requests.get(audio_url, proxies=proxies, timeout=25)
+    if resp.status_code == 200 and len(resp.content) >= 500:
+        return resp.content
+    return b""
+
 async def try_solve_recaptcha_audio(page, max_rounds=2):
-    """检测到 reCAPTCHA 挑战弹窗时尝试音频兜底；成功返回 True，失败返回 False"""
     bframe = await _find_recaptcha_bframe(page)
     if not bframe:
         return False
@@ -405,16 +446,14 @@ async def try_solve_recaptcha_audio(page, max_rounds=2):
         except Exception as e:
             print(f"⚠️ 切换音频挑战失败: {e}")
 
-        # 检查是否被 Google 封禁自动音频请求
         try:
             body_txt = (await bframe.locator("body").inner_text(timeout=4000) or "").lower()
-            if "try again later" in body_txt or "automated queries" in body_txt:
-                print("❌ reCAPTCHA 拒绝了自动化音频请求（Try again later）")
+            if "try again later" in body_txt or "automated queries" in body_txt or "나중에 다시 시도" in body_txt:
+                print("❌ reCAPTCHA 拒绝了自动化音频请求")
                 return False
         except Exception:
             pass
 
-        # 获取音频链接并下载
         audio_url = ""
         try:
             dl_link = bframe.locator(".rc-audiochallenge-tdownload-link, a[href*='payload']").first
@@ -432,12 +471,12 @@ async def try_solve_recaptcha_audio(page, max_rounds=2):
             return False
 
         try:
-            proxies = {"http": PROXY_SERVER, "https": PROXY_SERVER} if PROXY_SERVER else None
-            resp = requests.get(audio_url, proxies=proxies, timeout=20)
-            if resp.status_code != 200 or len(resp.content) < 500:
-                print(f"⚠️ 下载音频失败 (status={resp.status_code})")
+            audio_bytes = await _download_audio_via_context_or_requests(page, audio_url)
+            if not audio_bytes:
+                print("⚠️ 下载音频失败")
                 return False
-            transcript = _transcribe_audio_bytes(resp.content)
+
+            transcript = _transcribe_audio_bytes(audio_bytes)
             print(f"📝 音频转写结果: {transcript!r}")
             if not transcript:
                 return False
@@ -616,10 +655,8 @@ class WeirdhostAutomation:
 
                     print(f"✅ 登录成功，当前 URL: {page.url}")
 
-                # 1. 登录并严格校验
                 await perform_login()
 
-                # 2. 跳转服务器控制面板并确认未退回登录页
                 print(f"🌐 正在跳转到服务器控制面板: {SERVER_DETAIL_URL}")
                 await page.goto(SERVER_DETAIL_URL, wait_until="domcontentloaded", timeout=60000)
                 if not await handle_cloudflare(page, timeout=90):
@@ -631,7 +668,6 @@ class WeirdhostAutomation:
                     await page.screenshot(path="panel_redirected_login.png", full_page=True)
                     raise RuntimeError("访问服务器控制面板时停留在登录页，停止续期")
 
-                # 3. 等待面板数据渲染
                 print("⏳ 正在等待 React 异步加载控制面板数据...")
                 try:
                     await page.locator("text=유통기한").wait_for(state="visible", timeout=25000)
@@ -641,7 +677,6 @@ class WeirdhostAutomation:
 
                 print("✅ 服务器面板数据已成功渲染加载！")
 
-                # 4. 读取并保存原到期时间
                 self.old_expiry_time = await extract_expiry_time(page)
                 old_dt = parse_expiry_dt(self.old_expiry_time)
                 print(f"📅 续期前到期时间: {self.old_expiry_time}")
@@ -649,7 +684,6 @@ class WeirdhostAutomation:
                     await page.screenshot(path="old_expiry_missing.png", full_page=True)
                     raise RuntimeError("无法读取或解析续期前的到期时间")
 
-                # 5. 查找续期按钮
                 print("📄 正在寻找 '연장하기' 按钮...")
                 renew_btn = page.locator('button:has-text("연장하기"):visible, a:has-text("연장하기"):visible').first
                 try:
@@ -665,7 +699,6 @@ class WeirdhostAutomation:
                     self.push_telegram_notifications()
                     return True
 
-                # 6. 点击续期按钮并等待弹窗/Turnstile
                 await renew_btn.scroll_into_view_if_needed()
                 await asyncio.sleep(0.5)
                 print("🖱️ 点击 '연장하기' 按钮...")
@@ -679,7 +712,6 @@ class WeirdhostAutomation:
                     await page.screenshot(path="renew_turnstile_failed.png", full_page=True)
                     raise
 
-                # 7. 必须确认真正点击了弹窗中的有效确认按钮
                 dialog = page.locator('[role="dialog"]:visible').last
                 if await dialog.count() == 0:
                     await page.screenshot(path="renew_dialog_missing.png", full_page=True)
@@ -701,7 +733,6 @@ class WeirdhostAutomation:
                 await confirm_btn.click(timeout=10000)
                 await asyncio.sleep(4)
 
-                # 8. 刷新页面并等待服务器数据重新加载
                 print("🔄 正在刷新页面重新加载服务器数据...")
                 await page.reload(wait_until="domcontentloaded", timeout=60000)
                 if not await handle_cloudflare(page, timeout=90):
@@ -720,7 +751,6 @@ class WeirdhostAutomation:
 
                 await asyncio.sleep(2)
 
-                # 9. 重新读取到期时间并严格比较（新时间必须晚于旧时间）
                 self.new_expiry_time = await extract_expiry_time(page)
                 new_dt = parse_expiry_dt(self.new_expiry_time)
                 print(f"📅 续期后到期时间: {self.new_expiry_time}")
