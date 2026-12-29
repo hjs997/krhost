@@ -21,7 +21,7 @@ jobs:
       - name: 安装官方 Google Chrome、Xvfb 及中日韩文字体
         run: |
           sudo apt-get update
-          sudo apt-get install -y wget xvfb fonts-noto-cjk gnupg
+          sudo apt-get install -y wget xvfb fonts-noto-cjk gnupg unzip curl
           sudo install -m 0755 -d /etc/apt/keyrings
           wget -q -O - https://dl-ssl.google.com/linux/linux_signing_key.pub | gpg --dearmor | sudo tee /etc/apt/keyrings/google-chrome.gpg > /dev/null
           sudo chmod a+r /etc/apt/keyrings/google-chrome.gpg
@@ -48,17 +48,153 @@ jobs:
           pip install patchright requests
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
 
-      - name: ⚙ 设置代理 (sing-box)
-        continue-on-error: true
+      - name: ⚙ 设置代理 (Xray)
         env:
-          NODE_LINK: ${{ secrets.NODE_LINK }}
+          XRAY_CONFIG_B64: ${{ secrets.XRAY_CONFIG_B64 }}
         run: |
-          if [ -n "$NODE_LINK" ]; then
-            bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
-            sleep 3
-          else
-            echo "⚠️ 未配置 NODE_LINK，使用直连模式"
+          if [ -z "$XRAY_CONFIG_B64" ]; then
+            echo "⚠️ 未配置 XRAY_CONFIG_B64，使用直连模式"
+            exit 0
           fi
+
+          mkdir -p /tmp/xray
+
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import sys
+          from urllib.parse import parse_qs, unquote, urlparse
+
+          raw = os.environ.get("XRAY_CONFIG_B64", "").strip()
+          if not raw:
+              sys.exit(0)
+
+          def try_b64_decode(s: str) -> str:
+              cleaned = "".join(s.split())
+              padded = cleaned + "=" * (-len(cleaned) % 4)
+              try:
+                  return base64.b64decode(padded).decode("utf-8", errors="ignore").strip()
+              except Exception:
+                  return ""
+
+          text = raw
+          if not (text.startswith("{") or text.startswith("vless://")):
+              decoded = try_b64_decode(text)
+              if decoded:
+                  text = decoded
+
+          config = None
+          if text.startswith("{"):
+              config = json.loads(text)
+              print("ℹ️ 检测到 JSON 格式配置")
+          else:
+              vless_lines = [line.strip() for line in text.splitlines() if line.strip().startswith("vless://")]
+              if not vless_lines:
+                  print("❌ 无法识别 XRAY_CONFIG_B64 内容，请填写完整 JSON、vless:// 链接或它们的 Base64")
+                  sys.exit(1)
+
+              link = vless_lines[0]
+              u = urlparse(link)
+              qs = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
+
+              net_type = qs.get("type", "tcp").lower()
+              security = qs.get("security", "none").lower()
+
+              user_obj = {
+                  "id": unquote(u.username or ""),
+                  "encryption": qs.get("encryption", "none"),
+              }
+              if qs.get("flow"):
+                  user_obj["flow"] = qs["flow"]
+
+              stream = {"network": net_type, "security": security}
+
+              if security == "tls":
+                  tls_settings = {}
+                  if qs.get("sni") or u.hostname:
+                      tls_settings["serverName"] = qs.get("sni") or u.hostname
+                  if qs.get("fp"):
+                      tls_settings["fingerprint"] = qs["fp"]
+                  if qs.get("alpn"):
+                      tls_settings["alpn"] = [a.strip() for a in unquote(qs["alpn"]).split(",") if a.strip()]
+                  if qs.get("allowInsecure") in ("1", "true"):
+                      tls_settings["allowInsecure"] = True
+                  stream["tlsSettings"] = tls_settings
+              elif security == "reality":
+                  stream["realitySettings"] = {
+                      "serverName": qs.get("sni", ""),
+                      "fingerprint": qs.get("fp", "chrome"),
+                      "publicKey": qs.get("pbk", ""),
+                      "shortId": qs.get("sid", ""),
+                      "spiderX": unquote(qs.get("spx", "")),
+                  }
+
+              if net_type == "ws":
+                  ws_settings = {"path": unquote(qs.get("path", "/"))}
+                  if qs.get("host"):
+                      ws_settings["headers"] = {"Host": unquote(qs["host"])}
+                  stream["wsSettings"] = ws_settings
+              elif net_type == "grpc":
+                  stream["grpcSettings"] = {
+                      "serviceName": unquote(qs.get("serviceName", "")),
+                  }
+              elif net_type in ("xhttp", "splithttp"):
+                  xhttp_settings = {"path": unquote(qs.get("path", "/"))}
+                  if qs.get("host"):
+                      xhttp_settings["host"] = unquote(qs["host"])
+                  if qs.get("mode"):
+                      xhttp_settings["mode"] = qs["mode"]
+                  stream["xhttpSettings"] = xhttp_settings
+
+              config = {
+                  "log": {"loglevel": "warning"},
+                  "inbounds": [
+                      {
+                          "listen": "127.0.0.1",
+                          "port": 1080,
+                          "protocol": "socks",
+                          "settings": {"udp": True},
+                      }
+                  ],
+                  "outbounds": [
+                      {
+                          "protocol": "vless",
+                          "settings": {
+                              "vnext": [
+                                  {
+                                      "address": u.hostname,
+                                      "port": u.port or 443,
+                                      "users": [user_obj],
+                                  }
+                              ]
+                          },
+                          "streamSettings": stream,
+                      }
+                  ],
+              }
+              print(f"ℹ️ 已从 vless:// 链接生成配置 (network={net_type}, security={security}, port={u.port or 443})")
+
+          with open("/tmp/xray/config.json", "w", encoding="utf-8") as f:
+              json.dump(config, f, ensure_ascii=False, indent=2)
+          PY
+
+          curl -sSL -o /tmp/xray/xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          unzip -q -o /tmp/xray/xray.zip -d /tmp/xray
+          chmod +x /tmp/xray/xray
+
+          nohup /tmp/xray/xray run -c /tmp/xray/config.json > /tmp/xray/xray.log 2>&1 &
+          XRAY_PID=$!
+          sleep 2
+
+          if ! kill -0 "$XRAY_PID" 2>/dev/null; then
+            echo "❌ Xray 启动失败，日志如下："
+            cat /tmp/xray/xray.log
+            exit 1
+          fi
+
+          echo "✅ Xray started on 127.0.0.1:1080 (PID: $XRAY_PID)"
+          curl --socks5 127.0.0.1:1080 -sI --max-time 10 https://www.google.com | head -n 5 || true
 
       - name: 🎲 随机延迟（0-120秒）
         run: |
@@ -74,6 +210,9 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           PROXY_SERVER: socks5://127.0.0.1:1080
         run: |
+          if [ -z "${{ secrets.XRAY_CONFIG_B64 }}" ]; then
+            unset PROXY_SERVER
+          fi
           xvfb-run --auto-servernum python renew.py
 
       - name: 📸 上传运行截图 (便于排查)
