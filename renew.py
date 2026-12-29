@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Weirdhost 自动续期脚本（无 auth.json 持久化版本）
+Weirdhost 自动续期脚本
 """
 
 import asyncio
@@ -26,6 +26,17 @@ SERVER_DETAIL_URL = "https://hub.weirdhost.xyz/server/20b68126"
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+
+CF_IFRAME_SELECTOR = 'iframe[src*="challenges.cloudflare.com"]'
+SECURITY_TITLE_HINTS = (
+    "security verification",
+    "just a moment",
+    "attention required",
+    "checking your browser",
+    "보안 확인",
+    "잠시만",
+    "请稍候",
+)
 
 # =====================================================================
 #                      Telegram 推送模块
@@ -88,7 +99,7 @@ class TelegramNotifier:
         return self.send_message(message)
 
 # =====================================================================
-#                Cloudflare Turnstile 智能过盾核心函数
+#                Cloudflare Turnstile 过盾核心函数
 # =====================================================================
 
 async def _get_turnstile_token(page):
@@ -100,18 +111,18 @@ async def _get_turnstile_token(page):
                     if (window.turnstile && typeof window.turnstile.getResponse === 'function') {
                         let t = null;
                         try { t = window.turnstile.getResponse(); } catch (e) {}
-                        if (t && t.length > 20) return t;
+                        if (t && t.length > 30) return t;
                         for (let i = 0; i < 5; i++) {
                             try { t = window.turnstile.getResponse(String(i)); } catch (e) { t = null; }
-                            if (t && t.length > 20) return t;
+                            if (t && t.length > 30) return t;
                         }
                     }
                 } catch (e) {}
                 const inputs = document.querySelectorAll(
-                    'input[name="cf-turnstile-response"], input[name="g-recaptcha-response"]'
+                    'input[name="cf-turnstile-response"], input[id$="_response"], input[name="g-recaptcha-response"]'
                 );
                 for (const el of inputs) {
-                    if (el.value && el.value.length > 20) return el.value;
+                    if (el.value && el.value.length > 30) return el.value;
                 }
                 return null;
             }
@@ -120,68 +131,186 @@ async def _get_turnstile_token(page):
     except Exception:
         return None
 
-async def solve_modal_turnstile(page, timeout=60):
-    print("🛡️ 正在检测并处理 Cloudflare 验证...")
-    print("⏳ 模拟人类行为：正在进行环境热身等待...")
-    await asyncio.sleep(4.5)
+async def _find_visible_cf_frames(page):
+    result = []
+    try:
+        for handle in await page.query_selector_all(CF_IFRAME_SELECTOR):
+            try:
+                box = await handle.bounding_box()
+                if box and box["width"] > 10 and box["height"] > 10:
+                    result.append(handle)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return result
 
-    start_time = asyncio.get_event_loop().time()
-    last_click = 0
-    clicks = 0
+async def _cf_checkbox_visible(page):
+    for frame in page.frames:
+        if "challenges.cloudflare.com" not in (frame.url or ""):
+            continue
+        try:
+            if await frame.locator('input[type="checkbox"]:visible').count() > 0:
+                return True
+        except Exception:
+            continue
+    return False
 
-    while asyncio.get_event_loop().time() - start_time < timeout:
-        token = await _get_turnstile_token(page)
-        if token:
-            print("🎉 Cloudflare 验证通过，成功获取 Token！")
+async def _click_cf_checkbox(page, frame_el=None):
+    for frame in page.frames:
+        if "challenges.cloudflare.com" not in (frame.url or ""):
+            continue
+        try:
+            await frame.locator('input[type="checkbox"]').first.click(timeout=2500)
+            return True
+        except Exception:
+            continue
+
+    if frame_el is None:
+        return False
+    try:
+        try:
+            await frame_el.scroll_into_view_if_needed(timeout=3000)
+        except Exception:
+            pass
+        box = await frame_el.bounding_box()
+        if not box:
+            return False
+        x = box["x"] + random.uniform(18, 34)
+        y = box["y"] + box["height"] / 2 + random.uniform(-4, 4)
+        await page.mouse.move(x - random.uniform(30, 60), y + random.uniform(-8, 8), steps=8)
+        await asyncio.sleep(random.uniform(0.15, 0.4))
+        await page.mouse.move(x, y, steps=4)
+        await asyncio.sleep(random.uniform(0.05, 0.2))
+        await page.mouse.down()
+        await asyncio.sleep(random.uniform(0.04, 0.1))
+        await page.mouse.up()
+        return True
+    except Exception:
+        return False
+
+async def _is_security_check_page(page):
+    try:
+        title = (await page.title() or "").lower()
+        if any(h in title for h in SECURITY_TITLE_HINTS):
+            return True
+    except Exception:
+        return True
+    try:
+        text = (await page.locator("body").inner_text(timeout=4000) or "").lower()
+        return any(
+            k in text
+            for k in (
+                "performing security verification",
+                "verify you are human",
+                "checking your browser",
+                "보안 확인",
+                "사람인지 확인",
+            )
+        )
+    except Exception:
+        return False
+
+async def _has_interstitial_iframe(page):
+    try:
+        for handle in await page.query_selector_all(CF_IFRAME_SELECTOR):
+            src = await handle.get_attribute("src") or ""
+            if "/turnstile/" not in src:
+                return True
+    except Exception:
+        pass
+    return False
+
+async def handle_cloudflare(page, timeout=90):
+    async def challenge_active():
+        return await _has_interstitial_iframe(page) or await _is_security_check_page(page)
+
+    if not await challenge_active():
+        for _ in range(3):
+            await asyncio.sleep(1)
+            if await challenge_active():
+                break
+        else:
             return True
 
-        if asyncio.get_event_loop().time() - last_click > 4:
-            try:
-                clicked = False
-                for frame in page.frames:
-                    if "challenges.cloudflare.com" in (frame.url or ""):
-                        checkbox = frame.locator('input[type="checkbox"], label, .cb-lb').first
-                        if await checkbox.count() > 0:
-                            box = await checkbox.bounding_box()
-                            if box:
-                                await page.mouse.move(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2, steps=10)
-                                await asyncio.sleep(0.5)
-                            await checkbox.click(timeout=2000)
-                            print(f"🖱️ 第 {clicks + 1} 次：模拟人类平滑移动并点击复选框")
-                            clicked = True
-                            break
+    print("🔒 检测到 Cloudflare 整页验证...")
+    start = asyncio.get_event_loop().time()
+    last_click = 0
+    clear_rounds = 0
 
-                if not clicked:
-                    frames_handles = await page.query_selector_all('iframe[src*="challenges.cloudflare.com"]')
-                    for handle in frames_handles:
-                        box = await handle.bounding_box()
-                        if box and box['width'] > 10 and box['height'] > 10:
-                            x = box['x'] + random.uniform(15, 35)
-                            y = box['y'] + box['height'] / 2 + random.uniform(-3, 3)
+    while asyncio.get_event_loop().time() - start < timeout:
+        if not await challenge_active():
+            clear_rounds += 1
+            if clear_rounds >= 2:
+                print("✅ Cloudflare 整页验证通过！")
+                return True
+            await asyncio.sleep(1)
+            continue
+        clear_rounds = 0
 
-                            await page.mouse.move(x - 50, y + random.uniform(-15, 15), steps=15)
-                            await asyncio.sleep(0.4)
-                            await page.mouse.move(x, y, steps=5)
-                            await asyncio.sleep(0.2)
-                            await page.mouse.down()
-                            await asyncio.sleep(0.12)
-                            await page.mouse.up()
-
-                            print(f"🖱️ 第 {clicks + 1} 次：通过拟人化轨迹偏移点击 (x={int(x)}, y={int(y)})")
-                            clicked = True
-                            break
-
-                if clicked:
-                    clicks += 1
+        if asyncio.get_event_loop().time() - last_click > 6:
+            frames = await _find_visible_cf_frames(page)
+            if frames:
+                print("🖱️ 尝试点击整页验证复选框...")
+                if await _click_cf_checkbox(page, frames[-1]):
                     last_click = asyncio.get_event_loop().time()
-            except Exception as e:
-                print(f"⚠️ 点击尝试提示: {e}")
+                    await asyncio.sleep(random.uniform(3, 5))
+                    continue
+        await asyncio.sleep(1)
 
-        await asyncio.sleep(1.5)
+    print("⚠️ Cloudflare 整页验证等待超时。")
+    return False
+
+async def solve_modal_turnstile(page, timeout=45, no_frame_wait=12):
+    print("🛡️ 正在检测 Turnstile 验证...")
+    start = asyncio.get_event_loop().time()
+    last_click = 0
+    clicks = 0
+    no_frame_seconds = 0
+
+    while asyncio.get_event_loop().time() - start < timeout:
+        if await _get_turnstile_token(page):
+            print("✅ Turnstile 验证通过！")
+            return True
+
+        frames = await _find_visible_cf_frames(page)
+        if not frames:
+            no_frame_seconds += 1
+            if no_frame_seconds >= no_frame_wait and clicks == 0:
+                print("ℹ️ 未检测到 Turnstile 验证框，跳过等待。")
+                return True
+            await asyncio.sleep(1)
+            continue
+
+        no_frame_seconds = 0
+
+        if clicks > 0 and (asyncio.get_event_loop().time() - last_click > 4) and not await _cf_checkbox_visible(page):
+            await asyncio.sleep(2)
+            if not await _cf_checkbox_visible(page):
+                print("✅ Turnstile 复选框已消失，视为验证通过！")
+                return True
+
+        if (asyncio.get_event_loop().time() - last_click > 6) and await _cf_checkbox_visible(page):
+            print(f"🖱️ 点击 Turnstile 复选框（第 {clicks + 1} 次）...")
+            if await _click_cf_checkbox(page, frames[-1]):
+                clicks += 1
+                last_click = asyncio.get_event_loop().time()
+                await asyncio.sleep(random.uniform(3, 5))
+                continue
+
+        if clicks == 0 and (asyncio.get_event_loop().time() - start > 15) and (asyncio.get_event_loop().time() - last_click > 6):
+            if await _click_cf_checkbox(page, frames[-1]):
+                clicks += 1
+                last_click = asyncio.get_event_loop().time()
+                await asyncio.sleep(random.uniform(3, 5))
+                continue
+
+        await asyncio.sleep(1)
 
     if await _get_turnstile_token(page):
+        print("✅ Turnstile 验证通过！")
         return True
-    print("❌ Cloudflare 验证 Token 获取超时。")
+    print("⚠️ Turnstile 未获取到 Token，尝试继续后续流程。")
     return False
 
 # =====================================================================
@@ -215,11 +344,11 @@ class WeirdhostAutomation:
             browser = await p.chromium.launch(
                 headless=False,
                 channel="chrome",
+                proxy=proxy_config,
                 args=[
                     "--no-sandbox",
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
-                    "--window-size=1920,1080",
                     "--disable-blink-features=AutomationControlled",
                     "--disable-infobars",
                     "--no-first-run",
@@ -227,43 +356,23 @@ class WeirdhostAutomation:
                     "--password-store=basic",
                     "--use-mock-keychain",
                     "--hide-scrollbars",
-                    "--mute-audio"
-                ]
+                    "--mute-audio",
+                ],
             )
 
             context = await browser.new_context(
-                proxy=proxy_config,
-                viewport={"width": 1920, "height": 1080},
+                viewport=None,
                 locale="ko-KR",
                 timezone_id="Asia/Seoul",
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
             )
 
-            await context.add_init_script("""
-                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-                window.navigator.chrome = {
-                    runtime: {},
-                    loadTimes: function() {},
-                    cSI: function() {},
-                    app: {}
-                };
-                Object.defineProperty(navigator, 'languages', {
-                    get: () => ['ko-KR', 'ko', 'en-US', 'en']
-                });
-                Object.defineProperty(navigator, 'plugins', {
-                    get: () => [
-                        { name: 'Chrome PDF Plugin', filename: 'internal-pdf-plugin', description: 'Portable Document Format' },
-                        { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai', description: '' },
-                        { name: 'Native Client', filename: 'internal-nacl-plugin', description: '' }
-                    ]
-                });
-                const originalQuery = window.navigator.permissions.query;
-                window.navigator.permissions.query = (parameters) => (
-                    parameters.name === 'notifications' ?
-                        Promise.resolve({ state: 'denied' }) :
-                        originalQuery(parameters)
-                );
-            """)
+            await context.add_init_script(
+                """
+                try {
+                    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                } catch (e) {}
+                """
+            )
 
             page = await context.new_page()
 
@@ -271,53 +380,65 @@ class WeirdhostAutomation:
                 async def perform_login():
                     print(f"🌐 正在访问登录页: {self.login_url}")
                     await page.goto(self.login_url, wait_until="domcontentloaded", timeout=60000)
-
-                    await solve_modal_turnstile(page, timeout=40)
-                    await page.wait_for_load_state("networkidle")
+                    await handle_cloudflare(page, timeout=90)
 
                     print("📝 正在等待前端渲染登录表单...")
-                    await page.wait_for_selector('input[type="email"], input[type="text"]', timeout=30000)
-                    await asyncio.sleep(2)
+                    email_input = page.locator('input[type="email"], input[type="text"], input[name="email"], input[name="username"]').first
+                    password_input = page.locator('input[type="password"], input[name="password"]').first
+                    await email_input.wait_for(state="visible", timeout=30000)
+                    await password_input.wait_for(state="visible", timeout=30000)
+                    await asyncio.sleep(1.5)
 
-                    email_input = page.locator('input[type="email"], input[type="text"]').first
-                    await email_input.fill(self.email)
-
-                    password_input = page.locator('input[type="password"]').first
+                    await email_input.click()
+                    await email_input.fill(self.email.strip())
+                    await password_input.click()
                     await password_input.fill(self.password)
-                    await asyncio.sleep(1)
+
+                    actual_email = await email_input.input_value()
+                    actual_pwd_len = len(await password_input.input_value())
+                    print(f"ℹ️ 已填入账号: {actual_email} (密码长度: {actual_pwd_len})")
+                    if not actual_email or actual_pwd_len == 0:
+                        raise RuntimeError("登录表单未能成功填入账号或密码")
+
+                    await solve_modal_turnstile(page, timeout=40, no_frame_wait=10)
 
                     print("🖱️ 点击登录按钮...")
                     login_btn = page.locator('button:has-text("로그인"), button[type="submit"]').first
                     await login_btn.click()
 
-                    await solve_modal_turnstile(page, timeout=45)
-                    await page.wait_for_load_state("networkidle")
+                    start_wait = asyncio.get_event_loop().time()
+                    logged_in = False
+                    while asyncio.get_event_loop().time() - start_wait < 45:
+                        await handle_cloudflare(page, timeout=20)
+                        if "/auth/login" not in (page.url or ""):
+                            logged_in = True
+                            break
+                        await asyncio.sleep(1)
 
-                # 1. 直接执行账号密码登录
+                    if not logged_in:
+                        body_preview = (await page.locator("body").inner_text(timeout=5000) or "").strip()
+                        print(f"⚠️ 提交登录后仍停留在登录页，页面文本摘要: {body_preview[:200]!r}")
+                        await page.screenshot(path="login_stuck.png", full_page=True)
+
+                # 1. 执行账号密码登录
                 await perform_login()
 
                 # 2. 直达服务器后台
                 print(f"🌐 正在跳转到服务器控制面板: {SERVER_DETAIL_URL}")
                 await page.goto(SERVER_DETAIL_URL, wait_until="domcontentloaded", timeout=60000)
-                await asyncio.sleep(3)
+                await handle_cloudflare(page, timeout=90)
+                await asyncio.sleep(2)
 
-                body_text = await page.inner_text("body")
-                if any(k in body_text for k in ["Performing security verification", "Verify you are human", "보안 확인", "사람인지 확인"]):
-                    print("🛡️ 检测到跳转后台时触发了 Cloudflare 验证，开始自动处理...")
-                    await solve_modal_turnstile(page, timeout=40)
-                    await page.wait_for_load_state("networkidle")
-
-                # 如果被重定向回登录页，再补一次登录
-                if "/auth/login" in page.url or await page.locator('input[type="password"]').count() > 0:
-                    print("⚠️ 检测到仍在登录页，尝试再次登录...")
+                if "/auth/login" in (page.url or ""):
+                    print("⚠️ 跳转后台被踢回登录页，尝试重新登录一次...")
                     await perform_login()
                     await page.goto(SERVER_DETAIL_URL, wait_until="domcontentloaded", timeout=60000)
-                    await asyncio.sleep(3)
+                    await handle_cloudflare(page, timeout=90)
 
                 # 3. 等待数据渲染
                 print("⏳ 正在等待 React 异步加载控制面板数据...")
                 try:
-                    await page.locator("text=유통기한").wait_for(state="visible", timeout=20000)
+                    await page.locator("text=유통기한").wait_for(state="visible", timeout=25000)
                     print("✅ 服务器面板数据已成功渲染加载！")
                 except Exception as e:
                     print(f"⚠️ 等待到期时间文本超时，保存截图 'weirdhost_debug.png': {e}")
@@ -335,8 +456,7 @@ class WeirdhostAutomation:
 
                 # 5. 寻找并点击 '연장하기' 按钮
                 print("📄 正在寻找 '연장하기' 按钮...")
-                renew_btn = page.locator('button, a, div, span').filter(has_text="연장하기").first
-
+                renew_btn = page.locator("button, a, div, span").filter(has_text="연장하기").first
                 try:
                     await renew_btn.wait_for(state="visible", timeout=5000)
                 except Exception:
@@ -349,7 +469,7 @@ class WeirdhostAutomation:
                     print("🖱️ 成功点击了 '연장하기' 按钮！")
                     await asyncio.sleep(3)
 
-                    await solve_modal_turnstile(page, timeout=20)
+                    await solve_modal_turnstile(page, timeout=25, no_frame_wait=8)
 
                     confirm_btn = page.locator('button:has-text("확인"), button:has-text("연장"), div:has-text("확인"), a:has-text("확인")').first
                     if await confirm_btn.count() > 0:
