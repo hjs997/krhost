@@ -101,12 +101,14 @@ jobs:
               net_type = qs.get("type", "tcp").lower()
               security = qs.get("security", "none").lower()
 
-              user_obj = {
+              vless_settings = {
+                  "address": u.hostname,
+                  "port": u.port or 443,
                   "id": unquote(u.username or ""),
                   "encryption": qs.get("encryption", "none"),
               }
               if qs.get("flow"):
-                  user_obj["flow"] = qs["flow"]
+                  vless_settings["flow"] = qs["flow"]
 
               stream = {"network": net_type, "security": security}
 
@@ -160,15 +162,7 @@ jobs:
                   "outbounds": [
                       {
                           "protocol": "vless",
-                          "settings": {
-                              "vnext": [
-                                  {
-                                      "address": u.hostname,
-                                      "port": u.port or 443,
-                                      "users": [user_obj],
-                                  }
-                              ]
-                          },
+                          "settings": vless_settings,
                           "streamSettings": stream,
                       }
                   ],
