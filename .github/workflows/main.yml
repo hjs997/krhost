@@ -198,7 +198,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          PROXY_SERVER: socks5h://127.0.0.1:1080
+          PROXY_SERVER: socks5://127.0.0.1:1080
         run: |
           if [ -z "${{ secrets.XRAY_CONFIG_B64 }}" ]; then
             unset PROXY_SERVER
