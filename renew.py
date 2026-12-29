@@ -2,11 +2,10 @@
 # -*- coding: utf-8 -*-
 """
 Weirdhost 自动续期脚本
-- 严格校验登录、Turnstile、确认弹窗、刷新后到期时间晚于旧时间
-- 修复 requests SOCKS5 依赖（socks5h:// + PySocks）与 reCAPTCHA 音频兜底
 """
 
 import asyncio
+import base64
 import datetime
 from datetime import timedelta, timezone
 import os
@@ -22,10 +21,15 @@ from patchright.async_api import async_playwright
 # =====================================================================
 
 RAW_PROXY = (os.getenv("PROXY_SERVER") or "").strip()
-if RAW_PROXY.startswith("socks5://"):
-    PROXY_SERVER = "socks5h://" + RAW_PROXY[len("socks5://"):]
+if RAW_PROXY.startswith("socks5h://"):
+    BROWSER_PROXY = "socks5://" + RAW_PROXY[len("socks5h://"):]
+    REQUESTS_PROXY = RAW_PROXY
+elif RAW_PROXY.startswith("socks5://"):
+    BROWSER_PROXY = RAW_PROXY
+    REQUESTS_PROXY = "socks5h://" + RAW_PROXY[len("socks5://"):]
 else:
-    PROXY_SERVER = RAW_PROXY
+    BROWSER_PROXY = RAW_PROXY
+    REQUESTS_PROXY = RAW_PROXY
 
 WEIRDHOST_EMAIL = os.getenv("WEIRDHOST_EMAIL", "")
 WEIRDHOST_PASSWORD = os.getenv("WEIRDHOST_PASSWORD", "")
@@ -57,13 +61,16 @@ class TelegramNotifier:
         self.chat_id = chat_id or TELEGRAM_CHAT_ID
         self.enabled = bool(self.bot_token and self.chat_id)
 
+    def _proxies(self):
+        return {"http": REQUESTS_PROXY, "https": REQUESTS_PROXY} if REQUESTS_PROXY else None
+
     def send_message(self, message, parse_mode="HTML"):
         if not self.enabled:
             return False
         try:
             url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
             payload = {"chat_id": self.chat_id, "text": message, "parse_mode": parse_mode}
-            response = requests.post(url, json=payload, timeout=15)
+            response = requests.post(url, json=payload, proxies=self._proxies(), timeout=15)
             return response.json().get("ok", False)
         except Exception as e:
             print(f"❌ Telegram 推送异常: {e}")
@@ -79,7 +86,7 @@ class TelegramNotifier:
                 payload = {"chat_id": self.chat_id}
                 if caption:
                     payload["caption"] = caption
-                response = requests.post(url, data=payload, files=files, timeout=25)
+                response = requests.post(url, data=payload, files=files, proxies=self._proxies(), timeout=25)
                 return response.json().get("ok", False)
         except Exception as e:
             print(f"❌ Telegram 图片发送异常: {e}")
@@ -337,6 +344,7 @@ async def solve_modal_turnstile(page, timeout=45, no_frame_wait=10, strict=True)
 # =====================================================================
 
 def _transcribe_audio_bytes(audio_bytes):
+    proxies = {"http": REQUESTS_PROXY, "https": REQUESTS_PROXY} if REQUESTS_PROXY else None
     if OPENAI_API_KEY:
         try:
             resp = requests.post(
@@ -344,6 +352,7 @@ def _transcribe_audio_bytes(audio_bytes):
                 headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
                 files={"file": ("challenge.mp3", audio_bytes, "audio/mpeg")},
                 data={"model": "whisper-1"},
+                proxies=proxies,
                 timeout=30,
             )
             if resp.status_code == 200:
@@ -396,7 +405,6 @@ async def _find_recaptcha_bframe(page):
     return None
 
 async def _download_audio_via_context_or_requests(page, audio_url):
-    # 优先走当前浏览器上下文带 Cookie/会话下载；失败再退回 requests
     try:
         data_url = await page.evaluate(
             """
@@ -413,14 +421,13 @@ async def _download_audio_via_context_or_requests(page, audio_url):
             audio_url,
         )
         if data_url:
-            import base64
             raw = base64.b64decode(data_url)
             if len(raw) >= 500:
                 return raw
     except Exception:
         pass
 
-    proxies = {"http": PROXY_SERVER, "https": PROXY_SERVER} if PROXY_SERVER else None
+    proxies = {"http": REQUESTS_PROXY, "https": REQUESTS_PROXY} if REQUESTS_PROXY else None
     resp = requests.get(audio_url, proxies=proxies, timeout=25)
     if resp.status_code == 200 and len(resp.content) >= 500:
         return resp.content
@@ -551,7 +558,7 @@ class WeirdhostAutomation:
             return False
 
         async with async_playwright() as p:
-            proxy_config = {"server": PROXY_SERVER} if PROXY_SERVER else None
+            proxy_config = {"server": BROWSER_PROXY} if BROWSER_PROXY else None
 
             browser = await p.chromium.launch(
                 headless=False,
