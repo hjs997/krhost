@@ -1,8 +1,8 @@
 name: 🪄 Weirdhost 自动续期
 
 on:
-  #schedule:
-    #- cron: '0 0/12 * * *'  # 每 12 小时自动运行一次
+  # schedule:
+  #   - cron: '0 0/12 * * *'  # 每 12 小时自动运行一次
   workflow_dispatch:          # 支持手动触发
 
 jobs:
@@ -21,9 +21,11 @@ jobs:
       - name: 安装官方 Google Chrome、Xvfb 及中日韩文字体
         run: |
           sudo apt-get update
-          sudo apt-get install -y wget xvfb fonts-noto-cjk
-          wget -q -O - https://dl-ssl.google.com/linux/linux_signing_key.pub | sudo apt-key add -
-          sudo sh -c 'echo "deb [arch=amd64] http://dl.google.com/linux/chrome/deb/ stable main" >> /etc/apt/sources.list.d/google-chrome.list'
+          sudo apt-get install -y wget xvfb fonts-noto-cjk gnupg
+          sudo install -m 0755 -d /etc/apt/keyrings
+          wget -q -O - https://dl-ssl.google.com/linux/linux_signing_key.pub | gpg --dearmor | sudo tee /etc/apt/keyrings/google-chrome.gpg > /dev/null
+          sudo chmod a+r /etc/apt/keyrings/google-chrome.gpg
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list > /dev/null
           sudo apt-get update
           sudo apt-get install -y google-chrome-stable
 
@@ -63,17 +65,6 @@ jobs:
           delay=$((RANDOM % 120))
           echo "Random delay: ${delay}s"
           sleep $delay
-
-      - name: 🔑 写入登录凭证 (auth.json)
-        env:
-          AUTH_JSON_SECRET: ${{ secrets.AUTH_JSON }}
-        run: |
-          if [ -n "$AUTH_JSON_SECRET" ]; then
-            echo "$AUTH_JSON_SECRET" > auth.json
-            echo "✅ auth.json 写入成功"
-          else
-            echo "⚠️ 未检测到 AUTH_JSON 密钥，将尝试全新登录"
-          fi
 
       - name: 运行脚本 (使用 Xvfb 虚拟窗口渲染)
         env:
