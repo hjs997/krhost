@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Weirdhost 自动续期脚本
+Weirdhost 自动续期脚本（修复按钮误点 + 续期后新日期校验）
 """
 
 import asyncio
@@ -21,7 +21,6 @@ PROXY_SERVER = os.getenv("PROXY_SERVER", "")
 WEIRDHOST_EMAIL = os.getenv("WEIRDHOST_EMAIL", "")
 WEIRDHOST_PASSWORD = os.getenv("WEIRDHOST_PASSWORD", "")
 LOGIN_URL = "https://hub.weirdhost.xyz/auth/login"
-DASHBOARD_URL = "https://hub.weirdhost.xyz/"
 SERVER_DETAIL_URL = "https://hub.weirdhost.xyz/server/20b68126"
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -91,10 +90,12 @@ class TelegramNotifier:
         elif status == "Unexpired":
             message += "📊 续期结果: <b>ℹ️ 未到期</b>\n"
             message += f"🕛 到期时间: <code>{old_time}</code>\n"
-            message += "💡 提示: 未进入 2 天以内的续期窗口期\n"
+            message += "💡 提示: 当前未在可续期窗口期内\n"
         else:
             message += "📊 续期结果: <b>❌ 失败</b>\n"
-            message += f"🕛 到期时间: <code>{old_time}</code>\n"
+            message += f"🕛 旧到期: <code>{old_time}</code>\n"
+            if new_time:
+                message += f"🕡 当前到期: <code>{new_time}</code>\n"
 
         return self.send_message(message)
 
@@ -261,7 +262,7 @@ async def handle_cloudflare(page, timeout=90):
     print("⚠️ Cloudflare 整页验证等待超时。")
     return False
 
-async def solve_modal_turnstile(page, timeout=45, no_frame_wait=12):
+async def solve_modal_turnstile(page, timeout=45, no_frame_wait=10):
     print("🛡️ 正在检测 Turnstile 验证...")
     start = asyncio.get_event_loop().time()
     last_click = 0
@@ -312,6 +313,20 @@ async def solve_modal_turnstile(page, timeout=45, no_frame_wait=12):
         return True
     print("⚠️ Turnstile 未获取到 Token，尝试继续后续流程。")
     return False
+
+async def extract_expiry_time(page):
+    try:
+        body_text = await page.locator("body").inner_text(timeout=10000)
+        m = re.search(r"유통기한\s*(\d{4}-\d{2}-\d{2}\s*\d{2}:\d{2}:\d{2})", body_text)
+        if m:
+            return m.group(1).strip()
+        body_html = await page.content()
+        m = re.search(r"유통기한\s*(\d{4}-\d{2}-\d{2}\s*\d{2}:\d{2}:\d{2})", body_html)
+        if m:
+            return m.group(1).strip()
+    except Exception:
+        pass
+    return None
 
 # =====================================================================
 #                Weirdhost 自动化执行主逻辑 (Async)
@@ -407,20 +422,13 @@ class WeirdhostAutomation:
                     await login_btn.click()
 
                     start_wait = asyncio.get_event_loop().time()
-                    logged_in = False
                     while asyncio.get_event_loop().time() - start_wait < 45:
                         await handle_cloudflare(page, timeout=20)
                         if "/auth/login" not in (page.url or ""):
-                            logged_in = True
                             break
                         await asyncio.sleep(1)
 
-                    if not logged_in:
-                        body_preview = (await page.locator("body").inner_text(timeout=5000) or "").strip()
-                        print(f"⚠️ 提交登录后仍停留在登录页，页面文本摘要: {body_preview[:200]!r}")
-                        await page.screenshot(path="login_stuck.png", full_page=True)
-
-                # 1. 执行账号密码登录
+                # 1. 登录
                 await perform_login()
 
                 # 2. 直达服务器后台
@@ -437,58 +445,81 @@ class WeirdhostAutomation:
 
                 # 3. 等待数据渲染
                 print("⏳ 正在等待 React 异步加载控制面板数据...")
-                try:
-                    await page.locator("text=유통기한").wait_for(state="visible", timeout=25000)
-                    print("✅ 服务器面板数据已成功渲染加载！")
-                except Exception as e:
-                    print(f"⚠️ 等待到期时间文本超时，保存截图 'weirdhost_debug.png': {e}")
-                    await page.screenshot(path="weirdhost_debug.png", full_page=True)
-                    raise e
-
+                await page.locator("text=유통기한").wait_for(state="visible", timeout=25000)
+                print("✅ 服务器面板数据已成功渲染加载！")
                 print(f"✅ 当前所在页面 URL: {page.url}")
 
-                # 4. 读取到期时间
-                body_content = await page.content()
-                expiry_match = re.search(r"유통기한\s*(\d{4}-\d{2}-\d{2}\s*\d{2}:\d{2}:\d{2})", body_content)
-                if expiry_match:
-                    self.old_expiry_time = expiry_match.group(1).strip()
-                    print(f"📅 当前服务器到期时间: {self.old_expiry_time}")
+                # 4. 读取旧到期时间
+                self.old_expiry_time = await extract_expiry_time(page)
+                print(f"📅 当前服务器到期时间: {self.old_expiry_time}")
 
-                # 5. 寻找并点击 '연장하기' 按钮
+                # 5. 精准定位紫色的 '연장하기' button
                 print("📄 正在寻找 '연장하기' 按钮...")
-                renew_btn = page.locator("button, a, div, span").filter(has_text="연장하기").first
+                renew_btn = page.locator('button:has-text("연장하기"):visible, a:has-text("연장하기"):visible').first
+
                 try:
-                    await renew_btn.wait_for(state="visible", timeout=5000)
+                    await renew_btn.wait_for(state="visible", timeout=6000)
                 except Exception:
                     pass
 
-                if await renew_btn.count() > 0 and await renew_btn.is_visible():
-                    print("📄 检测到续期按钮，准备尝试点击...")
-                    await renew_btn.scroll_into_view_if_needed()
-                    await renew_btn.click(force=True)
-                    print("🖱️ 成功点击了 '연장하기' 按钮！")
-                    await asyncio.sleep(3)
+                if await renew_btn.count() == 0 or not await renew_btn.is_visible():
+                    print("ℹ️ 未找到可点击的 '연장하기' 按钮，可能尚未进入续期窗口期")
+                    self.renewal_status = "Unexpired"
+                    await page.screenshot(path="weirdhost_unexpired.png", full_page=True)
+                    self.generate_report_file()
+                    self.push_telegram_notifications()
+                    return True
 
-                    await solve_modal_turnstile(page, timeout=25, no_frame_wait=8)
+                await renew_btn.scroll_into_view_if_needed()
+                await asyncio.sleep(0.5)
+                print("🖱️ 点击 '연장하기' 按钮...")
+                await renew_btn.click(timeout=10000)
+                await asyncio.sleep(2.5)
+                await page.screenshot(path="after_click_renew.png", full_page=True)
 
-                    confirm_btn = page.locator('button:has-text("확인"), button:has-text("연장"), div:has-text("확인"), a:has-text("확인")').first
-                    if await confirm_btn.count() > 0:
-                        await confirm_btn.click(force=True)
-                        print("🎉 成功点击确认续期！")
-                        await asyncio.sleep(4)
-                    else:
-                        print("⚠️ 未找到二次确认弹窗的按钮，但主按钮已点击")
+                # 处理可能出现的弹窗/Turnstile
+                await solve_modal_turnstile(page, timeout=30, no_frame_wait=8)
 
+                # 只在弹窗/对话框内查找确认按钮，避免误点页面上已有的“지금 연장이 가능해요”
+                confirm_btn = page.locator(
+                    '[role="dialog"] button:has-text("확인"):visible, '
+                    '[role="dialog"] button:has-text("연장"):visible, '
+                    '[role="dialog"] button:has-text("Confirm"):visible, '
+                    'button:has-text("확인"):visible'
+                ).first
+
+                if await confirm_btn.count() > 0 and await confirm_btn.is_visible():
+                    print("🖱️ 检测到确认按钮，准备点击...")
+                    await confirm_btn.click(timeout=10000)
+                    await asyncio.sleep(4)
+                else:
+                    print("ℹ️ 未检测到二次确认按钮（可能点击 '연장하기' 后已直接提交）")
+
+                # 6. 刷新页面重新核对新到期时间，彻底杜绝假成功
+                print("🔄 正在刷新页面核对新到期时间...")
+                await page.reload(wait_until="domcontentloaded", timeout=60000)
+                await handle_cloudflare(page, timeout=60)
+                try:
+                    await page.locator("text=유통기한").wait_for(state="visible", timeout=20000)
+                except Exception:
+                    pass
+                await asyncio.sleep(2)
+
+                self.new_expiry_time = await extract_expiry_time(page)
+                print(f"📅 续期后读取到的到期时间: {self.new_expiry_time}")
+
+                if self.new_expiry_time and self.old_expiry_time and self.new_expiry_time != self.old_expiry_time:
+                    print(f"🎉 续期确认成功！{self.old_expiry_time} -> {self.new_expiry_time}")
                     self.renewal_status = "Success"
                     await page.screenshot(path="weirdhost_success_tg.png", full_page=True)
                 else:
-                    print("ℹ️ 未找到续期按钮，可能尚未到期或不在窗口期内")
-                    self.renewal_status = "Unexpired"
-                    await page.screenshot(path="weirdhost_unexpired.png", full_page=True)
+                    print("❌ 续期未生效（到期时间未变化）！请查看 after_click_renew.png 和 weirdhost_failed.png")
+                    self.renewal_status = "Failed"
+                    await page.screenshot(path="weirdhost_failed.png", full_page=True)
 
                 self.generate_report_file()
                 self.push_telegram_notifications()
-                return True
+                return self.renewal_status == "Success"
 
             except Exception as e:
                 print(f"❌ 运行过程中发生异常: {e}")
@@ -520,6 +551,8 @@ class WeirdhostAutomation:
             else:
                 content += "📊续期结果:❌Failed<br>\n"
                 content += f"🕛️旧到期时间: `{self.old_expiry_time or 'Unknown'}`<br>\n"
+                if self.new_expiry_time:
+                    content += f"🕡️当前到期时间: `{self.new_expiry_time}`<br>\n"
 
             with open("report-notify.md", "w", encoding="utf-8") as f:
                 f.write(content)
@@ -534,11 +567,13 @@ class WeirdhostAutomation:
             status=self.renewal_status,
             old_time=self.old_expiry_time or "Unknown",
             new_time=self.new_expiry_time,
-            run_time=current_time
+            run_time=current_time,
         )
 
         if self.renewal_status == "Success" and os.path.exists("weirdhost_success_tg.png"):
             self.telegram.send_photo("weirdhost_success_tg.png", caption=f"Weirdhost 续期成功截图\n{current_time}")
+        elif self.renewal_status == "Failed" and os.path.exists("weirdhost_failed.png"):
+            self.telegram.send_photo("weirdhost_failed.png", caption=f"Weirdhost 续期未生效截图\n{current_time}")
 
 if __name__ == "__main__":
     asyncio.run(WeirdhostAutomation().run())
