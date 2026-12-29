@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Weirdhost 自动续期脚本
+Weirdhost 自动续期脚本（严格登录/过盾/确认/时间晚于校验 + reCAPTCHA 音频兜底）
 """
 
 import asyncio
 import os
 import random
 import re
+import tempfile
 import datetime
 from datetime import timezone, timedelta
 import requests
@@ -25,8 +26,10 @@ SERVER_DETAIL_URL = "https://hub.weirdhost.xyz/server/20b68126"
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")  # 可选：若配置则用 Whisper 转写音频
 
 CF_IFRAME_SELECTOR = 'iframe[src*="challenges.cloudflare.com"]'
+RECAPTCHA_BFRAME_SELECTOR = 'iframe[src*="google.com/recaptcha/api2/bframe"], iframe[src*="recaptcha.net/recaptcha/api2/bframe"]'
 SECURITY_TITLE_HINTS = (
     "security verification",
     "just a moment",
@@ -322,6 +325,137 @@ async def solve_modal_turnstile(page, timeout=45, no_frame_wait=10, strict=True)
         raise RuntimeError(msg)
     return False
 
+# =====================================================================
+#                reCAPTCHA v2 音频挑战兜底模块
+# =====================================================================
+
+def _transcribe_audio_bytes(audio_bytes):
+    """尝试转写 reCAPTCHA 音频：优先 OpenAI Whisper（若配置 Key），其次 SpeechRecognition"""
+    if OPENAI_API_KEY:
+        try:
+            resp = requests.post(
+                "https://api.openai.com/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+                files={"file": ("challenge.mp3", audio_bytes, "audio/mpeg")},
+                data={"model": "whisper-1"},
+                timeout=30,
+            )
+            if resp.status_code == 200:
+                text = (resp.json().get("text") or "").strip()
+                if text:
+                    return text
+        except Exception as e:
+            print(f"⚠️ Whisper 转写异常: {e}")
+
+    try:
+        import speech_recognition as sr
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+            tmp.write(audio_bytes)
+            mp3_path = tmp.name
+        wav_path = mp3_path + ".wav"
+        try:
+            # 尝试用 ffmpeg 转 wav（Actions 环境通常有或可跳过）
+            rc = os.system(f'ffmpeg -y -loglevel error -i "{mp3_path}" "{wav_path}"')
+            target = wav_path if rc == 0 and os.path.exists(wav_path) else mp3_path
+            recognizer = sr.Recognizer()
+            with sr.AudioFile(target) as source:
+                audio_data = recognizer.record(source)
+            return recognizer.recognize_google(audio_data)
+        finally:
+            for p in (mp3_path, wav_path):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+    except Exception as e:
+        print(f"⚠️ 本地语音识别不可用或失败: {e}")
+
+    return ""
+
+async def _find_recaptcha_bframe(page):
+    for frame in page.frames:
+        url = frame.url or ""
+        if "google.com/recaptcha/api2/bframe" in url or "recaptcha.net/recaptcha/api2/bframe" in url:
+            try:
+                if await frame.locator("#audio-button, #recaptcha-audio-button, .rc-audiochallenge-tdownload-link").count() > 0:
+                    return frame
+            except Exception:
+                return frame
+    return None
+
+async def try_solve_recaptcha_audio(page, max_rounds=2):
+    """检测到 reCAPTCHA 挑战弹窗时尝试音频兜底；成功返回 True，失败返回 False"""
+    bframe = await _find_recaptcha_bframe(page)
+    if not bframe:
+        return False
+
+    print("🎧 检测到 reCAPTCHA 挑战弹窗，尝试音频验证兜底...")
+    for r in range(max_rounds):
+        bframe = await _find_recaptcha_bframe(page)
+        if not bframe:
+            return True
+
+        try:
+            audio_btn = bframe.locator("#recaptcha-audio-button, button[title*='audio'], button[aria-label*='audio']").first
+            if await audio_btn.count() > 0 and await audio_btn.is_visible():
+                print(f"🖱️ 点击音频挑战按钮（第 {r + 1} 轮）...")
+                await audio_btn.click(timeout=5000)
+                await asyncio.sleep(2.5)
+        except Exception as e:
+            print(f"⚠️ 切换音频挑战失败: {e}")
+
+        # 检查是否被 Google 封禁自动音频请求
+        try:
+            body_txt = (await bframe.locator("body").inner_text(timeout=4000) or "").lower()
+            if "try again later" in body_txt or "automated queries" in body_txt:
+                print("❌ reCAPTCHA 拒绝了自动化音频请求（Try again later）")
+                return False
+        except Exception:
+            pass
+
+        # 获取音频链接并下载
+        audio_url = ""
+        try:
+            dl_link = bframe.locator(".rc-audiochallenge-tdownload-link, a[href*='payload']").first
+            if await dl_link.count() > 0:
+                audio_url = await dl_link.get_attribute("href") or ""
+            if not audio_url:
+                audio_src = bframe.locator("audio#audio-source, audio source").first
+                if await audio_src.count() > 0:
+                    audio_url = await audio_src.get_attribute("src") or ""
+        except Exception:
+            pass
+
+        if not audio_url:
+            print("⚠️ 未能提取 reCAPTCHA 音频链接")
+            return False
+
+        try:
+            proxies = {"http": PROXY_SERVER, "https": PROXY_SERVER} if PROXY_SERVER else None
+            resp = requests.get(audio_url, proxies=proxies, timeout=20)
+            if resp.status_code != 200 or len(resp.content) < 500:
+                print(f"⚠️ 下载音频失败 (status={resp.status_code})")
+                return False
+            transcript = _transcribe_audio_bytes(resp.content)
+            print(f"📝 音频转写结果: {transcript!r}")
+            if not transcript:
+                return False
+
+            resp_input = bframe.locator("#audio-response, input[name='audio-response']").first
+            await resp_input.fill(transcript.strip(), timeout=5000)
+            verify_btn = bframe.locator("#recaptcha-verify-button, button[type='submit']").first
+            await verify_btn.click(timeout=5000)
+            await asyncio.sleep(3)
+
+            if "/auth/login" not in (page.url or ""):
+                print("✅ reCAPTCHA 音频验证通过，已离开登录页！")
+                return True
+        except Exception as e:
+            print(f"⚠️ 提交音频答案异常: {e}")
+
+    return "/auth/login" not in (page.url or "")
+
 def parse_expiry_dt(expiry_str):
     if not expiry_str:
         return None
@@ -453,7 +587,8 @@ class WeirdhostAutomation:
 
                     start_wait = asyncio.get_event_loop().time()
                     left_login_page = False
-                    while asyncio.get_event_loop().time() - start_wait < 45:
+                    audio_tried = False
+                    while asyncio.get_event_loop().time() - start_wait < 65:
                         if await _has_interstitial_iframe(page) or await _is_security_check_page(page):
                             if not await handle_cloudflare(page, timeout=25):
                                 break
@@ -461,11 +596,19 @@ class WeirdhostAutomation:
                         if "/auth/login" not in current_url:
                             left_login_page = True
                             break
+                        if not audio_tried and (asyncio.get_event_loop().time() - start_wait) >= 5:
+                            audio_tried = True
+                            await page.screenshot(path="recaptcha_before_audio.png", full_page=True)
+                            if await try_solve_recaptcha_audio(page):
+                                await asyncio.sleep(2)
+                                if "/auth/login" not in (page.url or ""):
+                                    left_login_page = True
+                                    break
                         await asyncio.sleep(1)
 
                     if not left_login_page:
                         await page.screenshot(path="login_stuck.png", full_page=True)
-                        raise RuntimeError("登录后仍停留在登录页面，停止续期")
+                        raise RuntimeError("登录后仍停留在登录页面（reCAPTCHA 音频兜底未通过），停止续期")
 
                     if await page.locator('input[type="password"]:visible').count() > 0:
                         await page.screenshot(path="login_form_still_visible.png", full_page=True)
@@ -652,7 +795,7 @@ class WeirdhostAutomation:
         if self.renewal_status == "Success" and os.path.exists("weirdhost_success_tg.png"):
             self.telegram.send_photo("weirdhost_success_tg.png", caption=f"Weirdhost 续期成功截图\n{current_time}")
         elif self.renewal_status == "Failed":
-            for img_name in ("weirdhost_failed.png", "renew_dialog_missing.png", "renew_confirm_missing.png", "login_stuck.png", "weirdhost_error.png"):
+            for img_name in ("weirdhost_failed.png", "renew_dialog_missing.png", "renew_confirm_missing.png", "login_stuck.png", "recaptcha_before_audio.png", "weirdhost_error.png"):
                 if os.path.exists(img_name):
                     self.telegram.send_photo(img_name, caption=f"Weirdhost 续期失败截图 ({img_name})\n{current_time}")
                     break
