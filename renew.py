@@ -107,7 +107,7 @@ class TelegramNotifier:
         elif status == "Unexpired":
             message += "📊 续期结果: <b>ℹ️ 未到期</b>\n"
             message += f"🕛 到期时间: <code>{old_time}</code>\n"
-            message += "💡 提示: 当前未在可续期窗口期内\n"
+            message += "💡 提示: 当前处于续期冷却窗口期或尚未到期\n"
         else:
             message += "📊 续期结果: <b>❌ 失败</b>\n"
             message += f"🕛 旧到期: <code>{old_time}</code>\n"
@@ -399,6 +399,8 @@ def _transcribe_audio_bytes(audio_bytes):
 
 async def _find_recaptcha_bframe(page):
     for frame in page.frames:
+        if frame.is_detached():
+            continue
         url = frame.url or ""
         if "google.com/recaptcha/api2/bframe" in url or "recaptcha.net/recaptcha/api2/bframe" in url:
             return frame
@@ -434,14 +436,19 @@ async def _download_audio_via_context_or_requests(page, audio_url):
     return b""
 
 async def try_solve_recaptcha_audio(page, max_rounds=2):
+    if "/auth/login" not in (page.url or ""):
+        return True
+
     bframe = await _find_recaptcha_bframe(page)
     if not bframe:
         return False
 
     print("🎧 检测到 reCAPTCHA 挑战弹窗，尝试音频验证兜底...")
     for r in range(max_rounds):
+        if "/auth/login" not in (page.url or ""):
+            return True
         bframe = await _find_recaptcha_bframe(page)
-        if not bframe:
+        if not bframe or bframe.is_detached():
             return True
 
         try:
@@ -451,7 +458,12 @@ async def try_solve_recaptcha_audio(page, max_rounds=2):
                 await audio_btn.click(timeout=5000)
                 await asyncio.sleep(2.5)
         except Exception as e:
+            if "/auth/login" not in (page.url or ""):
+                return True
             print(f"⚠️ 切换音频挑战失败: {e}")
+
+        if bframe.is_detached() or "/auth/login" not in (page.url or ""):
+            return True
 
         try:
             body_txt = (await bframe.locator("body").inner_text(timeout=4000) or "").lower()
@@ -459,7 +471,8 @@ async def try_solve_recaptcha_audio(page, max_rounds=2):
                 print("❌ reCAPTCHA 拒绝了自动化音频请求")
                 return False
         except Exception:
-            pass
+            if bframe.is_detached() or "/auth/login" not in (page.url or ""):
+                return True
 
         audio_url = ""
         try:
@@ -474,6 +487,8 @@ async def try_solve_recaptcha_audio(page, max_rounds=2):
             pass
 
         if not audio_url:
+            if bframe.is_detached() or "/auth/login" not in (page.url or ""):
+                return True
             print("⚠️ 未能提取 reCAPTCHA 音频链接")
             return False
 
@@ -488,6 +503,9 @@ async def try_solve_recaptcha_audio(page, max_rounds=2):
             if not transcript:
                 return False
 
+            if bframe.is_detached() or "/auth/login" not in (page.url or ""):
+                return True
+
             resp_input = bframe.locator("#audio-response, input[name='audio-response']").first
             await resp_input.fill(transcript.strip(), timeout=5000)
             verify_btn = bframe.locator("#recaptcha-verify-button, button[type='submit']").first
@@ -498,6 +516,8 @@ async def try_solve_recaptcha_audio(page, max_rounds=2):
                 print("✅ reCAPTCHA 音频验证通过，已离开登录页！")
                 return True
         except Exception as e:
+            if bframe.is_detached() or "/auth/login" not in (page.url or ""):
+                return True
             print(f"⚠️ 提交音频答案异常: {e}")
 
     return "/auth/login" not in (page.url or "")
@@ -526,6 +546,13 @@ async def extract_expiry_time(page):
     except Exception:
         pass
     return None
+
+async def is_in_cooldown_window(page):
+    try:
+        body_text = await page.locator("body").inner_text(timeout=5000)
+        return bool(re.search(r"(후에\s*연장할\s*수\s*있어요|후에\s*연장할수있어요|연장\s*쿨타임|연장\s*가능\s*시간)", body_text))
+    except Exception:
+        return False
 
 # =====================================================================
 #                Weirdhost 自动化执行主逻辑 (Async)
@@ -691,6 +718,14 @@ class WeirdhostAutomation:
                     await page.screenshot(path="old_expiry_missing.png", full_page=True)
                     raise RuntimeError("无法读取或解析续期前的到期时间")
 
+                if await is_in_cooldown_window(page):
+                    print("ℹ️ 当前处于续期冷却窗口期，暂不可续期")
+                    self.renewal_status = "Unexpired"
+                    await page.screenshot(path="weirdhost_unexpired.png", full_page=True)
+                    self.generate_report_file()
+                    self.push_telegram_notifications()
+                    return True
+
                 print("📄 正在寻找 '연장하기' 按钮...")
                 renew_btn = page.locator('button:has-text("연장하기"):visible, a:has-text("연장하기"):visible').first
                 try:
@@ -698,7 +733,7 @@ class WeirdhostAutomation:
                 except Exception:
                     pass
 
-                if await renew_btn.count() == 0 or not await renew_btn.is_visible():
+                if await renew_btn.count() == 0 or not await renew_btn.is_visible() or await renew_btn.is_disabled():
                     print("ℹ️ 未找到可点击的 '연장하기' 按钮，可能尚未进入续期窗口期")
                     self.renewal_status = "Unexpired"
                     await page.screenshot(path="weirdhost_unexpired.png", full_page=True)
@@ -719,26 +754,31 @@ class WeirdhostAutomation:
                     await page.screenshot(path="renew_turnstile_failed.png", full_page=True)
                     raise
 
+                # 若存在弹窗则点确认；若为原地提交（연장 중...）则直接等待处理完成
                 dialog = page.locator('[role="dialog"]:visible').last
-                if await dialog.count() == 0:
-                    await page.screenshot(path="renew_dialog_missing.png", full_page=True)
-                    raise RuntimeError("未检测到续期确认弹窗")
-
-                confirm_btn = dialog.locator(
-                    'button:has-text("확인"):visible, '
-                    'button:has-text("연장"):visible, '
-                    'button:has-text("Confirm"):visible, '
-                    'button[type="submit"]:visible'
-                ).first
-
-                if await confirm_btn.count() == 0 or not await confirm_btn.is_visible():
-                    await page.screenshot(path="renew_confirm_missing.png", full_page=True)
-                    raise RuntimeError("确认弹窗中未找到有效的确认按钮")
-
-                confirm_text = (await confirm_btn.inner_text() or "").strip()
-                print(f"🖱️ 确认点击弹窗按钮: {confirm_text!r}")
-                await confirm_btn.click(timeout=10000)
-                await asyncio.sleep(4)
+                if await dialog.count() > 0:
+                    confirm_btn = dialog.locator(
+                        'button:has-text("확인"):visible, '
+                        'button:has-text("연장"):visible, '
+                        'button:has-text("Confirm"):visible, '
+                        'button[type="submit"]:visible'
+                    ).first
+                    if await confirm_btn.count() > 0 and await confirm_btn.is_visible():
+                        confirm_text = (await confirm_btn.inner_text() or "").strip()
+                        print(f"🖱️ 确认点击弹窗按钮: {confirm_text!r}")
+                        await confirm_btn.click(timeout=10000)
+                        await asyncio.sleep(3)
+                else:
+                    print("ℹ️ 未检测到二次确认弹窗，按原地提交处理，等待 '연장 중...' 完成...")
+                    wait_start = asyncio.get_event_loop().time()
+                    while asyncio.get_event_loop().time() - wait_start < 20:
+                        try:
+                            txt = await page.locator("body").inner_text(timeout=3000)
+                            if "연장 중" not in txt:
+                                break
+                        except Exception:
+                            break
+                        await asyncio.sleep(1.5)
 
                 print("🔄 正在刷新页面重新加载服务器数据...")
                 await page.reload(wait_until="domcontentloaded", timeout=60000)
@@ -831,6 +871,8 @@ class WeirdhostAutomation:
 
         if self.renewal_status == "Success" and os.path.exists("weirdhost_success_tg.png"):
             self.telegram.send_photo("weirdhost_success_tg.png", caption=f"Weirdhost 续期成功截图\n{current_time}")
+        elif self.renewal_status == "Unexpired" and os.path.exists("weirdhost_unexpired.png"):
+            self.telegram.send_photo("weirdhost_unexpired.png", caption=f"Weirdhost 冷却/未到期截图\n{current_time}")
         elif self.renewal_status == "Failed":
             for img_name in ("weirdhost_failed.png", "renew_dialog_missing.png", "renew_confirm_missing.png", "login_stuck.png", "recaptcha_before_audio.png", "weirdhost_error.png"):
                 if os.path.exists(img_name):
