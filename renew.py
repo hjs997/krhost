@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Weirdhost 自动续期脚本
+Weirdhost 自动续期脚本（无 auth.json 持久化版本）
 """
 
 import asyncio
@@ -69,20 +69,20 @@ class TelegramNotifier:
         beijing_time = datetime.datetime.now(timezone(timedelta(hours=8)))
         timestamp = run_time or beijing_time.strftime("%Y-%m-%d %H:%M:%S")
 
-        message = f"<b>🎮 Weirdhost 续期通知</b>\n\n"
+        message = "<b>🎮 Weirdhost 续期通知</b>\n\n"
         message += f"🕐 运行时间: <code>{timestamp}</code>\n"
-        message += f"🖥 服务器: <code>🇰🇷 Weirdhost(KR)</code>\n\n"
+        message += "🖥 服务器: <code>🇰🇷 Weirdhost(KR)</code>\n\n"
 
         if status == "Success":
-            message += f"📊 续期结果: <b>✅ 成功</b>\n"
+            message += "📊 续期结果: <b>✅ 成功</b>\n"
             message += f"🕛 旧到期: <code>{old_time}</code>\n"
             message += f"🕡 新到期: <code>{new_time}</code>\n"
         elif status == "Unexpired":
-            message += f"📊 续期结果: <b>ℹ️ 未到期</b>\n"
+            message += "📊 续期结果: <b>ℹ️ 未到期</b>\n"
             message += f"🕛 到期时间: <code>{old_time}</code>\n"
-            message += f"💡 提示: 未进入 2 天以内的续期窗口期\n"
+            message += "💡 提示: 未进入 2 天以内的续期窗口期\n"
         else:
-            message += f"📊 续期结果: <b>❌ 失败</b>\n"
+            message += "📊 续期结果: <b>❌ 失败</b>\n"
             message += f"🕛 到期时间: <code>{old_time}</code>\n"
 
         return self.send_message(message)
@@ -144,7 +144,7 @@ async def solve_modal_turnstile(page, timeout=60):
                         if await checkbox.count() > 0:
                             box = await checkbox.bounding_box()
                             if box:
-                                await page.mouse.move(box['x'] + box['width']/2, box['y'] + box['height']/2, steps=10)
+                                await page.mouse.move(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2, steps=10)
                                 await asyncio.sleep(0.5)
                             await checkbox.click(timeout=2000)
                             print(f"🖱️ 第 {clicks + 1} 次：模拟人类平滑移动并点击复选框")
@@ -158,7 +158,7 @@ async def solve_modal_turnstile(page, timeout=60):
                         if box and box['width'] > 10 and box['height'] > 10:
                             x = box['x'] + random.uniform(15, 35)
                             y = box['y'] + box['height'] / 2 + random.uniform(-3, 3)
-                            
+
                             await page.mouse.move(x - 50, y + random.uniform(-15, 15), steps=15)
                             await asyncio.sleep(0.4)
                             await page.mouse.move(x, y, steps=5)
@@ -166,7 +166,7 @@ async def solve_modal_turnstile(page, timeout=60):
                             await page.mouse.down()
                             await asyncio.sleep(0.12)
                             await page.mouse.up()
-                            
+
                             print(f"🖱️ 第 {clicks + 1} 次：通过拟人化轨迹偏移点击 (x={int(x)}, y={int(y)})")
                             clicked = True
                             break
@@ -194,13 +194,20 @@ class WeirdhostAutomation:
         self.password = WEIRDHOST_PASSWORD
         self.login_url = LOGIN_URL
         self.telegram = TelegramNotifier()
-        
+
         self.old_expiry_time = None
         self.new_expiry_time = None
         self.renewal_status = "Unknown"
 
     async def run(self):
         print("🚀 开始 Weirdhost 自动续期流程...")
+
+        if not self.email or not self.password:
+            print("❌ 错误: 未设置 WEIRDHOST_EMAIL 或 WEIRDHOST_PASSWORD 环境变量!")
+            self.renewal_status = "Failed"
+            self.generate_report_file()
+            self.push_telegram_notifications()
+            return False
 
         async with async_playwright() as p:
             proxy_config = {"server": PROXY_SERVER} if PROXY_SERVER else None
@@ -224,11 +231,7 @@ class WeirdhostAutomation:
                 ]
             )
 
-            storage_path = "auth.json"
-            has_auth = os.path.exists(storage_path)
-
             context = await browser.new_context(
-                storage_state=storage_path if has_auth else None,
                 proxy=proxy_config,
                 viewport={"width": 1920, "height": 1080},
                 locale="ko-KR",
@@ -275,10 +278,10 @@ class WeirdhostAutomation:
                     print("📝 正在等待前端渲染登录表单...")
                     await page.wait_for_selector('input[type="email"], input[type="text"]', timeout=30000)
                     await asyncio.sleep(2)
-                    
+
                     email_input = page.locator('input[type="email"], input[type="text"]').first
                     await email_input.fill(self.email)
-                    
+
                     password_input = page.locator('input[type="password"]').first
                     await password_input.fill(self.password)
                     await asyncio.sleep(1)
@@ -290,43 +293,26 @@ class WeirdhostAutomation:
                     await solve_modal_turnstile(page, timeout=45)
                     await page.wait_for_load_state("networkidle")
 
-                    await context.storage_state(path="auth.json")
-                    print("💾 登录状态已成功保存到 auth.json")
-
-                # 1. 访问主页
-                if has_auth:
-                    print(f"🌐 正在使用 Cookie 访问主页: {DASHBOARD_URL}")
-                    await page.goto(DASHBOARD_URL, wait_until="domcontentloaded", timeout=60000)
-                    await asyncio.sleep(4)
-                    
-                    body_text = await page.inner_text("body")
-                    # 【核心修复】同时检测英文与韩语 Cloudflare 盾提示
-                    if any(k in body_text for k in ["Performing security verification", "Verify you are human", "보안 확인", "사람인지 확인"]):
-                        print("🛡️ 检测到主页存在 Cloudflare 验证（韩语/英语），开始自动处理...")
-                        await solve_modal_turnstile(page, timeout=40)
-                        await page.wait_for_load_state("networkidle")
-
-                    if "/auth/login" in page.url or await page.locator('input[type="email"]').count() > 0:
-                        print("⚠️ Cookie 已失效，切换为账号密码登录...")
-                        has_auth = False
-
-                if not has_auth:
-                    if not self.email or not self.password:
-                        print("❌ 错误: 未设置账号密码环境变量!")
-                        return False
-                    await perform_login()
+                # 1. 直接执行账号密码登录
+                await perform_login()
 
                 # 2. 直达服务器后台
                 print(f"🌐 正在跳转到服务器控制面板: {SERVER_DETAIL_URL}")
                 await page.goto(SERVER_DETAIL_URL, wait_until="domcontentloaded", timeout=60000)
                 await asyncio.sleep(3)
 
-                # 【核心修复】检查跳转后台时是否再次触发了韩语/英文 CF 盾
                 body_text = await page.inner_text("body")
                 if any(k in body_text for k in ["Performing security verification", "Verify you are human", "보안 확인", "사람인지 확인"]):
                     print("🛡️ 检测到跳转后台时触发了 Cloudflare 验证，开始自动处理...")
                     await solve_modal_turnstile(page, timeout=40)
                     await page.wait_for_load_state("networkidle")
+
+                # 如果被重定向回登录页，再补一次登录
+                if "/auth/login" in page.url or await page.locator('input[type="password"]').count() > 0:
+                    print("⚠️ 检测到仍在登录页，尝试再次登录...")
+                    await perform_login()
+                    await page.goto(SERVER_DETAIL_URL, wait_until="domcontentloaded", timeout=60000)
+                    await asyncio.sleep(3)
 
                 # 3. 等待数据渲染
                 print("⏳ 正在等待 React 异步加载控制面板数据...")
@@ -350,7 +336,7 @@ class WeirdhostAutomation:
                 # 5. 寻找并点击 '연장하기' 按钮
                 print("📄 正在寻找 '연장하기' 按钮...")
                 renew_btn = page.locator('button, a, div, span').filter(has_text="연장하기").first
-                
+
                 try:
                     await renew_btn.wait_for(state="visible", timeout=5000)
                 except Exception:
@@ -364,7 +350,7 @@ class WeirdhostAutomation:
                     await asyncio.sleep(3)
 
                     await solve_modal_turnstile(page, timeout=20)
-                    
+
                     confirm_btn = page.locator('button:has-text("확인"), button:has-text("연장"), div:has-text("확인"), a:has-text("확인")').first
                     if await confirm_btn.count() > 0:
                         await confirm_btn.click(force=True)
@@ -386,7 +372,10 @@ class WeirdhostAutomation:
 
             except Exception as e:
                 print(f"❌ 运行过程中发生异常: {e}")
-                await page.screenshot(path="weirdhost_error.png", full_page=True)
+                try:
+                    await page.screenshot(path="weirdhost_error.png", full_page=True)
+                except Exception:
+                    pass
                 self.renewal_status = "Failed"
                 self.generate_report_file()
                 self.push_telegram_notifications()
